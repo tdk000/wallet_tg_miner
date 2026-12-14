@@ -1470,17 +1470,76 @@ static int gpu_bench_cmd(const Options &o){
     return 0;
 }
 
-static double expected_attempts(const std::string &pat, bool ci){
+// ---------------------------------------------------------------------------
+//  Which characters can actually occur in a friendly address?
+//
+//  The address is 36 bytes: tag(1) | workchain(1) | hash(32) | crc16(2),
+//  base64url-encoded into 48 characters.  The tag and the workchain are fixed,
+//  so the first two characters are constants ("UQ" on mainnet, "0Q" on testnet)
+//  and the third one carries only two hash bits - it can be A, B, C or D and
+//  nothing else.  Everything from position 3 on is unconstrained (the CRC16
+//  tail is a function of the hash and is uniform over its 16 bits).
+//
+//  A pattern that asks for an impossible character would never match, so the
+//  CLI rejects it up front instead of searching forever.
+// ---------------------------------------------------------------------------
+static uint64_t address_char_mask(int idx, uint8_t tag){
+    if (idx == 0) return 1ULL << (tag >> 2);
+    if (idx == 1) return 1ULL << (((tag & 3) << 4) | 0);   // workchain = 0
+    if (idx == 2) return 0xFULL;                           // two free bits: A..D
+    return ~0ULL;
+}
+
+static int b64_value(char c){
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-') return 62;
+    if (c == '_') return 63;
+    return -1;
+}
+
+static uint64_t b64_pattern_mask(char c, bool ci){
+    int v = b64_value(c);
+    if (v < 0) return 0;
+    uint64_t m = 1ULL << v;
+    if (ci){
+        if (v < 26)      m |= 1ULL << (v + 26);   // A..Z -> a..z
+        else if (v < 52) m |= 1ULL << (v - 26);   // a..z -> A..Z
+    }
+    return m;
+}
+
+static int popcount64(uint64_t x){
+    int n = 0;
+    while (x){ x &= x - 1; n++; }
+    return n;
+}
+
+// 0 = impossible at this position, otherwise the expected number of attempts.
+static double expected_attempts(const std::string &pat, int start, bool ci, uint8_t tag){
     double e = 1.0;
-    for (char c : pat){
-        if (ci && std::isalpha((unsigned char)c)) e *= 32.0;
-        else e *= 64.0;
+    for (size_t i = 0; i < pat.size(); i++){
+        const int idx = start + (int)i;
+        if (idx < 0 || idx >= 48) return 0.0;
+        const uint64_t allow = address_char_mask(idx, tag);
+        const uint64_t want  = b64_pattern_mask(pat[i], ci);
+        const int n = popcount64(allow & want);
+        if (n == 0) return 0.0;                     // this character cannot occur here
+        e *= (double)popcount64(allow) / (double)n;
     }
     return e;
 }
 
+static uint8_t default_tag(bool testnet){ return testnet ? 0xD1 : 0x51; }
+
+// Suffix-style shorthand kept for the embeddable API.
+static double expected_attempts_suffix(const std::string &pat, bool ci){
+    return expected_attempts(pat, 48 - (int)pat.size(), ci, 0x51);
+}
+
 static void progress_loop(const Options &o, std::chrono::steady_clock::time_point t0){
-    double exp_tries = expected_attempts(o.pattern, o.ci);
+    double exp_tries = expected_attempts(o.pattern, o.matchStart, o.ci, default_tag(o.testnet));
     uint64_t last = 0;
     auto lastT = std::chrono::steady_clock::now();
     while (!g_stop.load()){
@@ -1762,7 +1821,7 @@ extern "C" int wtm_insecure_demo_fallback(unsigned long long index, wtm_fallback
 }
 
 extern "C" double wtm_expected_attempts(const char *pattern, int ci){
-    return expected_attempts(pattern ? std::string(pattern) : std::string(), ci != 0);
+    return expected_attempts_suffix(pattern ? std::string(pattern) : std::string(), ci != 0);
 }
 
 extern "C" int wtm_run(const wtm_params *p, wtm_result *out){
@@ -2154,6 +2213,31 @@ static int run_main(int argc, char **argv){
         }
     }
 
+    // Reject patterns that can never occur before spending CPU/GPU time on them.
+    {
+        const uint8_t tag = default_tag(o.testnet);
+        for (size_t i = 0; i < o.pattern.size(); i++){
+            const int idx = o.matchStart + (int)i;
+            const uint64_t allow = address_char_mask(idx, tag);
+            if ((allow & b64_pattern_mask(o.pattern[i], o.ci)) == 0){
+                fprintf(stderr,
+                    "error: pattern \"%s\" cannot occur at position %d: %s\n",
+                    o.pattern.c_str(), idx,
+                    idx == 0 ? "the first character is always the address tag (UQ / 0Q)" :
+                    idx == 1 ? "the second character is always Q for workchain 0" :
+                    idx == 2 ? "the third character can only be A, B, C or D (the tag and \n"
+                               "       workchain take the rest of those two characters)" :
+                               "this character is not reachable here");
+                if (idx >= 2 && idx <= 4 && o.prefix.size())
+                    fprintf(stderr,
+                        "hint : use --at %d to match \"%s\" a few characters later, or pick a\n"
+                        "       pattern starting with A-D for --prefix\n",
+                        idx + 1, o.pattern.c_str());
+                return 2;
+            }
+        }
+    }
+
     if (o.testnet && !o.haveSubwallet) o.subwalletId = kSubwalletTestnet;
 
     int nthreads = o.threads > 0 ? o.threads : (int)std::thread::hardware_concurrency();
@@ -2163,7 +2247,7 @@ static int run_main(int argc, char **argv){
            o.mode.c_str(), o.scheme.c_str(), o.pattern.c_str(), o.matchStart, (int)o.ci, nthreads,
            o.testnet ? "  [testnet]" : "");
     {
-        double e = expected_attempts(o.pattern, o.ci);
+        double e = expected_attempts(o.pattern, o.matchStart, o.ci, default_tag(o.testnet));
         printf("expected ~%.3g attempts for this pattern\n\n", e);
     }
 

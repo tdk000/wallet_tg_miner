@@ -219,6 +219,14 @@ The default `subwalletId` values come from the official Telegram Wallet contract
 
 Pattern characters are the base64url alphabet: `A-Z a-z 0-9 - _`.
 
+> **Not every address position is free.** The address is 36 bytes: tag (1),
+> workchain (1), hash (32), CRC16 (2). The tag and the workchain are fixed, so the
+> first two characters are always `UQ` (or `0Q` on testnet), and **the third
+> character can only be `A`, `B`, `C` or `D`** — it carries just two free hash
+> bits. An `--prefix` must therefore start with `A-D`: `--prefix user` can never
+> match, while `--prefix dark` or `--prefix user --at 3` will. Since 1.4.0 the tool
+> checks this up front and exits with a hint instead of searching forever.
+
 Examples:
 
 ```bash
