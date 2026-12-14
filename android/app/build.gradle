@@ -11,8 +11,8 @@ android {
         applicationId "com.wallettg.miner"
         minSdk 24
         targetSdk 34
-        versionCode 9
-        versionName "1.4.0"
+        versionCode 10
+        versionName "1.4.1"
 
         ndk {
             // Covers the vast majority of phones in use.
