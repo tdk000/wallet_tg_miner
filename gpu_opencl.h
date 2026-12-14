@@ -74,6 +74,7 @@ private:
     // One pipeline slot: device buffers + host staging that must outlive the
     // non-blocking writes.
     struct Slot {
+        cl_command_queue q = nullptr;   // this slot's own in-order queue
         cl_mem in = nullptr, lens = nullptr, out = nullptr;
         size_t capIn = 0, capLens = 0, capOut = 0;
         std::vector<uint8_t>     hostPool;
@@ -87,7 +88,8 @@ private:
     OclApi       api_;
     Info         info_;
     cl_context   ctx_  = nullptr;
-    cl_command_queue q_ = nullptr;
+    cl_command_queue q_ = nullptr;                 // synchronous derive() path
+    std::array<cl_command_queue, kDepth> queues_{}; // one per pipeline slot
     cl_program   prog_ = nullptr;
     cl_kernel    kern_ = nullptr;
     cl_mem       bufMnem_ = nullptr;

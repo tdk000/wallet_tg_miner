@@ -879,6 +879,8 @@ struct Options {
     bool gpuInfo = false;
     bool gpuTest = false;
     bool gpuBench = false;
+    int  gpuBatch = 1 << 16;                        // candidates per GPU batch
+    int  gpuDepth = gpu::AppDeriver::kDepth;        // batches in flight
     std::string pattern;
 
     // legacy weak-phrase tools (see "Legacy deterministic fallback stream")
@@ -1211,7 +1213,10 @@ static GpuRun gpu_phrase_search(const Options &o, Found &f, int nthreads){
                gi.device.c_str(), gi.vendor.c_str(), gi.computeUnits, gi.version.c_str());
     }
 
-    const size_t B = (size_t)1 << 16;
+    const size_t B = (size_t)(o.gpuBatch > 0 ? o.gpuBatch : (1 << 16));
+    int depth = o.gpuDepth;
+    if (depth < 1) depth = 1;
+    if (depth > gpu::AppDeriver::kDepth) depth = gpu::AppDeriver::kDepth;
     const int entBytes = bip39_ent_bytes(o.words);
     const int nt = nthreads < 1 ? 1 : nthreads;
 
@@ -1223,7 +1228,7 @@ static GpuRun gpu_phrase_search(const Options &o, Found &f, int nthreads){
 
     while (!g_stop.load()){
         // Keep the pipeline fed.
-        while (der.inFlight() < gpu::AppDeriver::kDepth && !g_stop.load()){
+        while (der.inFlight() < depth && !g_stop.load()){
             if (o.maxTries && g_attempts.load(std::memory_order_relaxed) >= o.maxTries){ g_stop = true; break; }
             gen.clear();
             gen.reserve(B);
@@ -1336,7 +1341,7 @@ static int gpu_bench_cmd(const Options &o){
 
     int nt = o.threads > 0 ? o.threads : (int)std::thread::hardware_concurrency();
     if (nt <= 0) nt = 1;
-    const size_t B = (size_t)1 << 16;
+    const size_t B = (size_t)(o.gpuBatch > 0 ? o.gpuBatch : (1 << 16));
     const int entBytes = 12;
 
     bool fast = false;
@@ -1402,35 +1407,47 @@ static int gpu_bench_cmd(const Options &o){
     }
     const double t_sync = dt(sync0, clk());
 
-    // ---- phase 2: pipelined ---------------------------------------------
-    const auto pipe0 = clk();
-    int submitted = 0, done = 0;
-    double tail2 = 0;
-    while (submitted < nb && der.inFlight() < gpu::AppDeriver::kDepth){
-        gen(mn);
-        if (!der.submit(std::move(mn), &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
-        submitted++;
-    }
-    while (done < nb){
-        if (!der.wait(mn, sec, &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
-        tail2 += tail_time(sec);
-        done++;
-        if (submitted < nb){
+    // ---- phase 2: pipelined, sweeping the pipeline depth ----------------
+    // Depth 1 is the same code as depth 3 with no batching ahead, so the sweep
+    // shows both the overlap gain and what the busy GPU costs the CPU tail.
+    double t_pipe[4] = {0, 0, 0, 0};
+    double tail_pipe[4] = {0, 0, 0, 0};
+    const int maxDepth = gpu::AppDeriver::kDepth;
+    for (int d = 1; d <= maxDepth; d++){
+        const auto pipe0 = clk();
+        int submitted = 0, done = 0;
+        while (submitted < nb && der.inFlight() < d){
             gen(mn);
             if (!der.submit(std::move(mn), &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
             submitted++;
         }
+        while (done < nb){
+            if (!der.wait(mn, sec, &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
+            tail_pipe[d] += tail_time(sec);
+            done++;
+            if (submitted < nb){
+                gen(mn);
+                if (!der.submit(std::move(mn), &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
+                submitted++;
+            }
+        }
+        t_pipe[d] = dt(pipe0, clk());
     }
-    const double t_pipe = dt(pipe0, clk());
 
     const double work = (double)nb * (double)B;
-    printf("synchronous   : %10.0f mnemonics/s\n", work / t_sync);
+    printf("synchronous   : %10.0f mnemonics/s   (derive() then tail)\n", work / t_sync);
     printf("  mnemonics   : %8.2f s   (%.0f %% of wall)\n", gen1,  100.0 * gen1  / t_sync);
     printf("  gpu stage   : %8.2f s   (%.0f %% of wall)\n", gpu1,  100.0 * gpu1  / t_sync);
     printf("  cpu tail    : %8.2f s   (%.0f %% of wall)\n", tail1, 100.0 * tail1 / t_sync);
-    printf("pipelined     : %10.0f mnemonics/s\n", work / t_pipe);
-    printf("  cpu tail    : %8.2f s\n", tail2);
-    printf("overlap gain  : x%.2f\n", t_sync / t_pipe);
+    printf("\npipelined     : rate      cpu tail   overlap\n");
+    for (int d = 1; d <= maxDepth; d++){
+        printf("  depth %d     : %8.0f/s  %6.2f s    x%.2f\n",
+               d, work / t_pipe[d], tail_pipe[d], t_sync / t_pipe[d]);
+    }
+    int best = 1;
+    for (int d = 2; d <= maxDepth; d++) if (t_pipe[d] < t_pipe[best]) best = d;
+    printf("\nbest depth    : %d (x%.2f vs synchronous)\n", best, t_sync / t_pipe[best]);
+    printf("use           : --gpu-depth %d\n", best);
     if (fast)
         printf("\nnote: the CPU tail uses the fast fixed-base ed25519; with the\n"
                "      Monocypher version the tail would be ~3x longer.\n");
@@ -1989,6 +2006,10 @@ static void usage(const char *prog, bool dev = false){
 "  --gpu-info         print the detected OpenCL device and exit\n"
 "  --gpu-test         check that GPU and CPU derivations agree, then exit\n"
 "  --gpu-bench        measure the GPU pipeline with and without overlap\n"
+"  --gpu-batch N      candidates per batch (default 65536).  Larger batches\n"
+"                     amortise the sync points; 262144 helps on a slow CPU.\n"
+"  --gpu-depth N      batches kept in flight (default 3; 1 disables overlap)\n"
+"  --gpu-sync         same as --gpu-depth 1\n"
 "  --wizard           interactive prompt: search / old-phrase check / demo\n"
 "                     (used automatically on double-click)\n"
 "  --lang ru|en|cn   UI language (default ru; or env WTM_LANG)\n"
@@ -2045,6 +2066,13 @@ static int run_main(int argc, char **argv){
         else if (a == "--gpu-info")          o.gpuInfo = true;
         else if (a == "--gpu-test")          o.gpuTest = true;
         else if (a == "--gpu-bench")         o.gpuBench = true;
+        else if (a == "--gpu-batch"){        o.gpuBatch = atoi(need(i).c_str());
+                                             if (o.gpuBatch < 1024) o.gpuBatch = 1024;
+                                             if (o.gpuBatch > (1 << 22)) o.gpuBatch = 1 << 22; }
+        else if (a == "--gpu-depth"){        o.gpuDepth = atoi(need(i).c_str());
+                                             if (o.gpuDepth < 1) o.gpuDepth = 1;
+                                             if (o.gpuDepth > gpu::AppDeriver::kDepth) o.gpuDepth = gpu::AppDeriver::kDepth; }
+        else if (a == "--gpu-sync")          o.gpuDepth = 1;
         else if (a == "--help-dev")          { usage(argv[0], true); return 0; }
         else if (a == "--check-fallback-phrase")  { o.checkFallback = true; o.checkPhrase = need(i); }
         else if (a == "--insecure-demo-fallback") { o.demoFallback = true; }

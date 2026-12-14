@@ -219,6 +219,15 @@ bool AppDeriver::init(std::string *err) {
         if (err) *err = "clCreateCommandQueue failed";
         shutdown(); return false;
     }
+    // One in-order queue per pipeline slot: a blocking read must wait for that
+    // slot's kernel only, not for the batches queued after it.
+    for (int i = 0; i < kDepth; i++) {
+        queues_[i] = api_.CreateCommandQueue(ctx_, dev, 0, &rc);
+        if (!queues_[i] || rc != CL_SUCCESS) {
+            if (err) *err = "clCreateCommandQueue(slot) failed";
+            shutdown(); return false;
+        }
+    }
 
     const char *src = GPU_APP_KERNEL_SRC;
     size_t slen = std::strlen(src);
@@ -351,6 +360,9 @@ void AppDeriver::releaseSlots() {
         }
     }
     queue_.clear();
+    if (api_.ReleaseCommandQueue) {
+        for (cl_command_queue &q : queues_) { if (q) { api_.ReleaseCommandQueue(q); q = nullptr; } }
+    }
 }
 
 bool AppDeriver::ensureSlot(Slot &s, size_t needMnem, size_t needLens, size_t needOut, std::string *err) {
@@ -392,6 +404,8 @@ bool AppDeriver::submit(std::vector<std::string> &&mnemonics, std::string *err) 
     }
     if (si == (size_t)-1) { if (err) *err = "GPU pipeline is full"; return false; }
     Slot &s = slots_[si];
+    s.q = queues_[si];
+    if (!s.q) { if (err) *err = "slot queue is null"; return false; }
 
     size_t maxlen = 0;
     for (const std::string &x : mnemonics) if (x.size() > maxlen) maxlen = x.size();
@@ -411,8 +425,8 @@ bool AppDeriver::submit(std::vector<std::string> &&mnemonics, std::string *err) 
 
     // Non-blocking writes: the data is copied by the runtime while the kernel
     // of a previous batch is still running.
-    api_.EnqueueWriteBuffer(q_, s.in,   CL_FALSE, 0, needMnem, s.hostPool.data(), 0, nullptr, nullptr);
-    api_.EnqueueWriteBuffer(q_, s.lens, CL_FALSE, 0, needLens, s.hostLens.data(), 0, nullptr, nullptr);
+    api_.EnqueueWriteBuffer(s.q, s.in,   CL_FALSE, 0, needMnem, s.hostPool.data(), 0, nullptr, nullptr);
+    api_.EnqueueWriteBuffer(s.q, s.lens, CL_FALSE, 0, needLens, s.hostLens.data(), 0, nullptr, nullptr);
 
     cl_uint cnt = (cl_uint)count;
     api_.SetKernelArg(kern_, 0, sizeof(cl_mem),  &s.in);
@@ -426,7 +440,7 @@ bool AppDeriver::submit(std::vector<std::string> &&mnemonics, std::string *err) 
     if (local == 0) local = 1;
     size_t global = ((count + local - 1) / local) * local;
 
-    cl_int rc = api_.EnqueueNDRangeKernel(q_, kern_, 1, nullptr, &global, &local, 0, nullptr, nullptr);
+    cl_int rc = api_.EnqueueNDRangeKernel(s.q, kern_, 1, nullptr, &global, &local, 0, nullptr, nullptr);
     if (rc != CL_SUCCESS) { if (err) *err = "clEnqueueNDRangeKernel failed"; return false; }
 
     s.count = count;
@@ -445,7 +459,7 @@ bool AppDeriver::wait(std::vector<std::string> &mnemonics, std::vector<uint8_t> 
     auto t0 = std::chrono::steady_clock::now();
     // Blocking read of the OLDEST batch.  The queue is in-order, so this waits
     // for this slot's kernel only - later batches keep the GPU busy.
-    cl_int rc = api_.EnqueueReadBuffer(q_, s.out, CL_TRUE, 0, s.count * 32, secrets.data(), 0, nullptr, nullptr);
+    cl_int rc = api_.EnqueueReadBuffer(s.q, s.out, CL_TRUE, 0, s.count * 32, secrets.data(), 0, nullptr, nullptr);
     auto t1 = std::chrono::steady_clock::now();
     lastSeconds_ = std::chrono::duration<double>(t1 - t0).count();
     if (rc != CL_SUCCESS) { if (err) *err = "clEnqueueReadBuffer failed"; return false; }
