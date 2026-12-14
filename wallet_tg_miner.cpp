@@ -1394,44 +1394,53 @@ static int gpu_bench_cmd(const Options &o){
     };
 
     const int nb = 4;
+    const int reps = 2;    // keep the best of two sweeps: shared hosts are noisy
+    const int maxDepth = gpu::AppDeriver::kDepth;
 
-    // ---- phase 1: synchronous -------------------------------------------
-    double gen1 = 0, gpu1 = 0, tail1 = 0;
-    const auto sync0 = clk();
-    for (int i = 0; i < nb; i++){
-        auto a0 = clk(); gen(mn);               gen1  += dt(a0, clk());
-        a0 = clk();
-        if (!der.derive(mn, sec, &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
-        gpu1 += dt(a0, clk());
-        tail1 += tail_time(sec);
+    // ---- phase 1: synchronous (derive() then tail), best of `reps` -------
+    double t_sync = 0, gen1 = 0, gpu1 = 0, tail1 = 0;
+    for (int rep = 0; rep < reps; rep++){
+        double g = 0, u = 0, tl = 0;
+        const auto sync0 = clk();
+        for (int i = 0; i < nb; i++){
+            auto a0 = clk(); gen(mn); g += dt(a0, clk());
+            a0 = clk();
+            if (!der.derive(mn, sec, &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
+            u += dt(a0, clk());
+            tl += tail_time(sec);
+        }
+        const double t = dt(sync0, clk());
+        if (rep == 0 || t < t_sync){ t_sync = t; gen1 = g; gpu1 = u; tail1 = tl; }
     }
-    const double t_sync = dt(sync0, clk());
 
     // ---- phase 2: pipelined, sweeping the pipeline depth ----------------
-    // Depth 1 is the same code as depth 3 with no batching ahead, so the sweep
-    // shows both the overlap gain and what the busy GPU costs the CPU tail.
+    // Depth 1 runs the same code with nothing queued ahead, so the sweep shows
+    // both the overlap gain and what the busy GPU costs the CPU tail.
     double t_pipe[4] = {0, 0, 0, 0};
     double tail_pipe[4] = {0, 0, 0, 0};
-    const int maxDepth = gpu::AppDeriver::kDepth;
     for (int d = 1; d <= maxDepth; d++){
-        const auto pipe0 = clk();
-        int submitted = 0, done = 0;
-        while (submitted < nb && der.inFlight() < d){
-            gen(mn);
-            if (!der.submit(std::move(mn), &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
-            submitted++;
-        }
-        while (done < nb){
-            if (!der.wait(mn, sec, &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
-            tail_pipe[d] += tail_time(sec);
-            done++;
-            if (submitted < nb){
+        for (int rep = 0; rep < reps; rep++){
+            const auto pipe0 = clk();
+            int submitted = 0, done = 0;
+            double tl = 0;
+            while (submitted < nb && der.inFlight() < d){
                 gen(mn);
                 if (!der.submit(std::move(mn), &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
                 submitted++;
             }
+            while (done < nb){
+                if (!der.wait(mn, sec, &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
+                tl += tail_time(sec);
+                done++;
+                if (submitted < nb){
+                    gen(mn);
+                    if (!der.submit(std::move(mn), &err)){ fprintf(stderr, "[gpu] %s\n", err.c_str()); return 1; }
+                    submitted++;
+                }
+            }
+            const double t = dt(pipe0, clk());
+            if (rep == 0 || t < t_pipe[d]){ t_pipe[d] = t; tail_pipe[d] = tl; }
         }
-        t_pipe[d] = dt(pipe0, clk());
     }
 
     const double work = (double)nb * (double)B;
@@ -1446,8 +1455,15 @@ static int gpu_bench_cmd(const Options &o){
     }
     int best = 1;
     for (int d = 2; d <= maxDepth; d++) if (t_pipe[d] < t_pipe[best]) best = d;
-    printf("\nbest depth    : %d (x%.2f vs synchronous)\n", best, t_sync / t_pipe[best]);
+    double gain = t_sync / t_pipe[best];
+    // Within noise the depths are equal: prefer the one that does not queue
+    // extra batches, it keeps GPU memory and latency low.
+    if (gain < 1.02) { best = 1; gain = t_sync / t_pipe[1]; }
+    printf("\nbest depth    : %d (x%.2f vs synchronous, best of %d sweeps)\n",
+           best, gain, reps);
     printf("use           : --gpu-depth %d\n", best);
+    if (best == 1)
+        printf("                (overlap does not pay here: the GPU is the bottleneck)\n");
     if (fast)
         printf("\nnote: the CPU tail uses the fast fixed-base ed25519; with the\n"
                "      Monocypher version the tail would be ~3x longer.\n");
